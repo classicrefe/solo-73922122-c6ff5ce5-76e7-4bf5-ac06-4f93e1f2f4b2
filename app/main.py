@@ -26,11 +26,14 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="补绣工单服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "绣机断线后按「少扎完好针」生成补绣清单，SQLite 记录进度。\n\n"
         "流程：创建工单 → 只领当前清单首段（领出扣一次穿线）→ 报工；"
-        "未收尾的报工会停机并按剩余穿线次数重排。"
+        "未收尾的报工会停机并按剩余穿线次数重排。\n\n"
+        "报工只划去领取记录所指剪线段内已确认补完的针位；旧 SQLite 库首次查单时"
+        "按建单脱线记录与同段已完工领段自动恢复跨段误销的针位（见 "
+        "`scripts/seed_legacy_recovery.py` 与 README「旧单恢复」演示）。"
     ),
     lifespan=lifespan,
 )
@@ -77,9 +80,22 @@ def get_order(order_id: str):
 
 @app.get("/orders/{order_id}/events", tags=["工单"])
 def get_events(order_id: str) -> list[dict]:
-    """查看工单操作流水（创建、领工、报工、重排、停工）。"""
+    """查看工单操作流水（创建、领工、报工、重排、停工、旧单恢复）。"""
     try:
         return service.get_order_events(order_id)
+    except service.ServiceError as exc:
+        return _error(exc)
+
+
+@app.get("/orders/{order_id}/recovery", tags=["工单"])
+def get_recovery(order_id: str) -> dict:
+    """查看旧 SQLite 库的恢复状态（clean/recovered/held/failed）与恢复明细。
+
+    查单（``GET /orders/{id}``）时已自动完成一次性恢复；本接口用于在 /docs
+    里单独核对恢复标记、被恢复的针位差异和切换后的清单版本。
+    """
+    try:
+        return service.get_recovery_status(order_id)
     except service.ServiceError as exc:
         return _error(exc)
 

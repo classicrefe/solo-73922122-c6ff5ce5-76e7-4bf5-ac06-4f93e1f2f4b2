@@ -84,8 +84,25 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TEXT NOT NULL
 );
 
+-- Per-order legacy-data recovery marker.  Orders created by the current code
+-- get a ``clean`` row at creation; databases written by the buggy cross-segment
+-- build have no row, so the first read reconciles the accounts once and records
+-- the outcome here (restart never re-runs the recovery re-plan).
+CREATE TABLE IF NOT EXISTS order_recovery (
+    order_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,              -- clean | recovered | held | failed
+    open_claim_id INTEGER,             -- held: the old unreported claim to settle first
+    staged_version INTEGER,            -- reserved for a pre-staged recovery list
+    activated_version INTEGER,         -- plan version switched to after recovery
+    detail TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_claims_order ON claims(order_id);
 CREATE INDEX IF NOT EXISTS idx_events_order ON events(order_id);
+CREATE INDEX IF NOT EXISTS idx_recovery_status ON order_recovery(status);
 """
 
 

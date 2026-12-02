@@ -126,6 +126,19 @@ class OpenClaimOut(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class RecoveryOut(BaseModel):
+    """旧库恢复状态：clean（本版新建/账目一致）、recovered（已恢复并换清单）、
+    held（存在已领未报旧段，结清后再换清单）、failed（恢复失败，原账保留、停发工段）。"""
+
+    status: str
+    open_claim_id: int | None = None
+    staged_version: int | None = None
+    activated_version: int | None = None
+    error: str | None = None
+    detail: dict = Field(default_factory=dict)
+    updated_at: str | None = None
+
+
 class WorkOrderOut(BaseModel):
     id: str
     piece_code: str
@@ -138,6 +151,7 @@ class WorkOrderOut(BaseModel):
     segments: list[SegmentOut]
     progress: ProgressOut
     open_claim: OpenClaimOut | None = None
+    recovery: RecoveryOut | None = None
     created_at: str
     updated_at: str
 

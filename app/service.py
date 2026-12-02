@@ -33,8 +33,10 @@ Reporting
 
 A report references a ``claim_id``:
 
-* ``completed=true`` -- the whole passage was walked and the tail locked.  Its
-  broken intervals are struck off, the claim closes, and the order returns to
+* ``completed=true`` -- the whole passage was walked and the tail locked.  Only
+  the needle positions **inside the cut segment named by the claim's pass** are
+  struck off (needle numbers are per segment, so two segments may legitimately
+  share the same numbers).  The claim closes, and the order returns to
   ``running`` (or ``finished`` when nothing is left).
 * ``completed=false`` -- the machine stopped mid-pass; the breaks are **kept**
   (脱线照旧), the claim closes, the consumed threading stays consumed, and the
@@ -46,6 +48,30 @@ Report idempotency: replaying a report for the same ``claim_id`` returns the
 original stored receipt and never re-plans or re-consumes budget (报工重送沿用
 原回执).  Superseded plan versions are closed; a claim referencing one cannot be
 used to claim again (旧清单不能再领).
+
+Legacy database recovery
+-----------------------
+
+The first release struck a completed pass's ``covered`` ranges against **every**
+segment, so when two cut segments had overlapping needle numbers, finishing one
+segment erased the other segment's pending positions and could close the order
+early.  The old SQLite file is opened as-is; on first read of a legacy order
+(no ``order_recovery`` marker) the accounts are reconciled from
+``segments.initial_intervals`` (the creation records, never mutated by the old
+bug) minus the ``covered`` ranges of that same segment's **completed** claims.
+
+* No open claim: the restored intervals are re-planned against the **current**
+  remaining threading count (consumed threadings stay consumed); the new list is
+  activated immediately, and infeasibility stops the order.
+* An unreported claimed segment exists: the old claim keeps being reported
+  against its original pass (仍按原领段接报); only after it settles does the
+  order switch to the recovery re-plan (结清后再换清单).
+* Reconciliation is per order and marker-persisted: recovering one order never
+  blocks another, and a restart never repeats the switch (重启不重复换清单).
+* If reconciliation fails, the recovery transaction rolls back (original
+  accounts are kept), a ``failed`` marker is persisted, and claiming that order
+  is rejected with ``recovery_failed`` (暂停发放该单工段); reports of an already
+  issued claim and replays keep working.
 """
 
 from __future__ import annotations
@@ -71,6 +97,11 @@ STATUS_FINISHED = "finished"
 PASS_PENDING = "pending"
 PASS_CLAIMED = "claimed"
 PASS_REPAIRED = "repaired"
+
+RECOVERY_CLEAN = "clean"
+RECOVERY_RECOVERED = "recovered"
+RECOVERY_HELD = "held"
+RECOVERY_FAILED = "failed"
 
 STOP_NOTE_INCOMPLETE = "未收尾：机器已停机，脱线照旧，按剩余穿线次数重排"
 
@@ -152,6 +183,8 @@ def create_order(payload) -> dict:
                  db.dumps([iv.as_list() for iv in seg.intervals])),
             )
         _insert_plan(conn, order_id, version)
+        _upsert_recovery(conn, order_id, RECOVERY_CLEAN,
+                         detail={"note": "本版新建工单，账目未受跨段误销影响"})
         _log(conn, order_id, "created", {"plan_version": 1, "feasible": version["feasible"]})
         if stopped:
             _log(conn, order_id, "stopped", {"reason": outcome.reason, "plan_version": 1})
@@ -242,17 +275,33 @@ def _read_claims(conn, order_id: str) -> list[dict]:
 
 
 def get_order(order_id: str) -> dict:
+    recovery = ensure_recovered(order_id)
     with db.reader() as conn:
-        return _serialize_order(conn, order_id)
+        return _serialize_order(conn, order_id, recovery=recovery)
 
 
 def list_orders() -> list[dict]:
     with db.reader() as conn:
         rows = conn.execute("SELECT id FROM orders ORDER BY created_at DESC, id").fetchall()
-        return [_serialize_order(conn, r["id"]) for r in rows]
+        order_ids = [r["id"] for r in rows]
+    result = []
+    for order_id in order_ids:
+        # Recovery is per order and marker-persisted; one legacy order being
+        # reconciled never blocks reads/claims/reports of the others.
+        recovery = ensure_recovered(order_id)
+        with db.reader() as conn:
+            result.append(_serialize_order(conn, order_id, recovery=recovery))
+    return result
 
 
-def _serialize_order(conn, order_id: str) -> dict:
+def get_recovery_status(order_id: str) -> dict:
+    recovery = ensure_recovered(order_id)
+    if recovery is None:
+        raise ServiceError(404, "order_not_found", f"工单 {order_id} 不存在")
+    return _recovery_dict(recovery)
+
+
+def _serialize_order(conn, order_id: str, recovery: dict | None = None) -> dict:
     order = _read_order(conn, order_id)
     segments = _read_segments(conn, order_id)
     plans = _read_plans(conn, order_id)
@@ -322,8 +371,23 @@ def _serialize_order(conn, order_id: str) -> dict:
             "threadings_consumed": order["initial_threadings"] - remaining,
         },
         "open_claim": None if open_claim is None else _claim_dict(open_claim),
+        "recovery": _recovery_dict(recovery),
         "created_at": order["created_at"],
         "updated_at": order["updated_at"],
+    }
+
+
+def _recovery_dict(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {
+        "status": row["status"],
+        "open_claim_id": row["open_claim_id"],
+        "staged_version": row["staged_version"],
+        "activated_version": row["activated_version"],
+        "error": row["error"],
+        "detail": db.loads(row["detail"]) or {},
+        "updated_at": row["updated_at"],
     }
 
 
@@ -350,6 +414,7 @@ def _claim_dict(claim: dict) -> dict:
 
 
 def claim_first_pass(order_id: str, request_id: str | None = None) -> dict:
+    recovery = ensure_recovered(order_id)
     with db.transaction() as conn:
         order = _read_order(conn, order_id)
         claims = _read_claims(conn, order_id)
@@ -359,6 +424,11 @@ def claim_first_pass(order_id: str, request_id: str | None = None) -> dict:
             if existing is not None:
                 return _claim_response(order, existing, reused=True)
 
+        if recovery is not None and recovery["status"] == RECOVERY_FAILED:
+            raise ServiceError(
+                409, "recovery_failed",
+                "旧单恢复失败，已保留原账；该工单工段暂停发放，请人工核对 SQLite 账目后再处理",
+            )
         if order["status"] == STATUS_STOPPED:
             raise ServiceError(409, "stopped", "工单已停工，不能领取，请查看停工提示")
         if order["status"] == STATUS_FINISHED:
@@ -439,6 +509,9 @@ def _claim_response(order: dict, claim: dict, reused: bool) -> dict:
 
 def report_pass(order_id: str, claim_id: int, completed: bool,
                 request_id: str | None = None) -> dict:
+    # Recovery is reconciled lazily on first contact; a held legacy order keeps
+    # its open claim on the original list until that claim is settled.
+    recovery = ensure_recovered(order_id)
     with db.transaction() as conn:
         order = _read_order(conn, order_id)
         row = conn.execute(
@@ -462,13 +535,30 @@ def report_pass(order_id: str, claim_id: int, completed: bool,
             raise ServiceError(500, "claim_corrupt", "领取记录对应的工段不存在")
         claimed_pass = claim_payload["passes"][pass_index]
 
+        held_switch = (
+            recovery is not None
+            and recovery["status"] == RECOVERY_HELD
+            and recovery["open_claim_id"] == claim_id
+        )
+
         replan_info = None
+        recovery_switch = None
         if completed:
             _apply_completion(conn, order_id, claim, claimed_pass)
-            notice = None
+            if held_switch:
+                # 旧领段已按原指令结清（报工只划本段），此刻才换成恢复清单。
+                recovery_switch = _finalize_held_recovery_completed(
+                    conn, order_id, claim)
         else:
             replan_info = _apply_incomplete(conn, order_id, claim, claimed_pass)
             notice = replan_info["notice"]
+            if held_switch:
+                # _apply_incomplete 已经按恢复后的账目重排并换了清单版本。
+                recovery_switch = _mark_recovery_recovered(
+                    conn, order_id, replan_info["plan_version"],
+                    settled="incomplete")
+        if completed:
+            notice = None
 
         order_after = _read_order(conn, order_id)
         receipt = {
@@ -484,6 +574,7 @@ def report_pass(order_id: str, claim_id: int, completed: bool,
             "machine_stopped": bool(order_after["machine_stopped"]),
             "stop_notice": notice,
             "replanned": replan_info,
+            "recovery": recovery_switch,
             "reused": False,
         }
         conn.execute(
@@ -527,10 +618,18 @@ def _strike_off(segments: list[dict], covered: list[list[int]]) -> None:
 
 def _apply_completion(conn, order_id: str, claim: dict, claimed_pass: dict) -> None:
     segments = _read_segments(conn, order_id)
-    _strike_off(segments, claimed_pass["covered"])
-    for seg in segments:
-        conn.execute("UPDATE segments SET intervals=? WHERE order_id=? AND seq=?",
-                     (db.dumps(seg["intervals"]), order_id, seg["seq"]))
+    # 针号按剪线段各自编号，两段针号可以重叠。报工只能划去「领工记录所指
+    # 剪线段」内已确认补完的针位，绝不能把 covered 套用到其他剪线段。
+    target_name = claimed_pass.get("segment")
+    target = next((s for s in segments if s["name"] == target_name), None)
+    if target is None:
+        raise ServiceError(
+            500, "segment_missing",
+            f"领取记录 {claim['id']} 所指剪线段 {target_name!r} 不在工单中",
+        )
+    _strike_off([target], claimed_pass["covered"])
+    conn.execute("UPDATE segments SET intervals=? WHERE order_id=? AND seq=?",
+                 (db.dumps(target["intervals"]), order_id, target["seq"]))
     _set_pass_status(conn, order_id, claim["plan_version"], claim["pass_seq"], PASS_REPAIRED)
 
     pending = sum(len(s["intervals"]) for s in segments)
@@ -548,7 +647,8 @@ def _apply_completion(conn, order_id: str, claim: dict, claimed_pass: dict) -> N
             (STATUS_RUNNING, _now(), order_id),
         )
     _log(conn, order_id, "reported_complete",
-         {"claim_id": claim["id"], "struck_off": claimed_pass["covered"]})
+         {"claim_id": claim["id"], "segment": target_name,
+          "struck_off": claimed_pass["covered"]})
 
 
 def _apply_incomplete(conn, order_id: str, claim: dict, claimed_pass: dict) -> dict:
@@ -583,7 +683,8 @@ def _close_plan(conn, order_id: str, version: int) -> None:
 # --------------------------------------------------------------------- re-plan
 
 
-def _replan(conn, order_id: str) -> dict:
+def _replan(conn, order_id: str, *, event_kind: str = "replanned",
+            event_detail: dict | None = None) -> dict:
     order = _read_order(conn, order_id)
     rows = _read_segments(conn, order_id)
     segments = _segments_from_rows(rows)
@@ -601,10 +702,12 @@ def _replan(conn, order_id: str) -> dict:
                stop_notice=?, updated_at=? WHERE id=?""",
         (next_version, status, int(stopped), version["notice"], _now(), order_id),
     )
-    _log(conn, order_id, "replanned",
-         {"plan_version": next_version, "feasible": version["feasible"],
-          "reason": outcome.reason,
-          "remaining_threadings": order["remaining_threadings"]})
+    detail = {"plan_version": next_version, "feasible": version["feasible"],
+              "reason": outcome.reason,
+              "remaining_threadings": order["remaining_threadings"]}
+    if event_detail:
+        detail.update(event_detail)
+    _log(conn, order_id, event_kind, detail)
     if stopped:
         _log(conn, order_id, "stopped", {"reason": outcome.reason,
                                           "plan_version": next_version})
@@ -627,6 +730,258 @@ def _segments_from_rows(rows: list[dict]) -> list[Segment]:
     ]
 
 
+# --------------------------------------------------------------------- recovery
+
+
+def _canonical_intervals(intervals: list) -> list[list[int]]:
+    """Sort interval lists and merge overlapping/adjacent ranges."""
+
+    pairs = sorted((int(a), int(b)) for a, b in intervals if int(b) >= int(a))
+    merged: list[list[int]] = []
+    for left, right in pairs:
+        if merged and left <= merged[-1][1] + 1:
+            if right > merged[-1][1]:
+                merged[-1][1] = right
+        else:
+            merged.append([left, right])
+    return merged
+
+
+def _subtract_cuts(intervals: list[list[int]], cuts: list[list[int]]) -> list[list[int]]:
+    pieces = [list(iv) for iv in intervals]
+    for cut in cuts:
+        pieces = [piece for iv in pieces for piece in _subtract(iv, list(cut))]
+    return pieces
+
+
+def _reconstruct_pending(segments: list[dict], claims: list[dict]) -> dict[str, list[list[int]]]:
+    """Recover the true pending intervals of every segment from old accounts.
+
+    Source of truth: the creation-time ``initial_intervals`` (the buggy build
+    never rewrote them) minus the ``covered_broken_intervals`` of claims that
+    were reported completed **for that same segment**.  A completed claim of
+    another segment whose needle numbers coincide must never subtract here --
+    that cross-segment subtraction was the bug being repaired.
+    """
+
+    completed_cuts_by_segment: dict[str, list[list[list[int]]]] = {}
+    for claim in claims:
+        if claim["report_completed"] != 1:
+            continue
+        try:
+            payload = db.loads(claim["pass_payload"]) or {}
+        except (ValueError, TypeError) as exc:
+            raise ServiceError(
+                500, "recovery_corrupt",
+                f"领取记录 {claim['id']} 的工段数据损坏，无法恢复：{exc}",
+            ) from exc
+        name = payload.get("segment")
+        cuts = payload.get("covered_broken_intervals") or []
+        if not isinstance(name, str) or not isinstance(cuts, list):
+            raise ServiceError(
+                500, "recovery_corrupt",
+                f"领取记录 {claim['id']} 的工段数据缺少剪线段或覆盖针位，无法恢复",
+            )
+        completed_cuts_by_segment.setdefault(name, []).append(cuts)
+
+    reconstructed: dict[str, list[list[int]]] = {}
+    for seg in segments:
+        remaining = [list(iv) for iv in seg["initial_intervals"]]
+        for cuts in completed_cuts_by_segment.get(seg["name"], []):
+            remaining = _subtract_cuts(remaining, cuts)
+        reconstructed[seg["name"]] = _canonical_intervals(remaining)
+    return reconstructed
+
+
+def _upsert_recovery(conn, order_id: str, status: str, *,
+                     open_claim_id: int | None = None,
+                     activated_version: int | None = None,
+                     detail: dict | None = None,
+                     error: str | None = None) -> None:
+    now = _now()
+    conn.execute(
+        """INSERT INTO order_recovery
+               (order_id, status, open_claim_id, staged_version, activated_version,
+                detail, error, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(order_id) DO UPDATE SET
+               status=excluded.status,
+               open_claim_id=excluded.open_claim_id,
+               staged_version=excluded.staged_version,
+               activated_version=excluded.activated_version,
+               detail=excluded.detail,
+               error=excluded.error,
+               updated_at=excluded.updated_at""",
+        (order_id, status, open_claim_id, None, activated_version,
+         db.dumps(detail or {}), error, now, now),
+    )
+
+
+def _read_recovery_row(conn, order_id: str):
+    return conn.execute(
+        "SELECT * FROM order_recovery WHERE order_id=?", (order_id,)
+    ).fetchone()
+
+
+def ensure_recovered(order_id: str) -> dict | None:
+    """Reconcile a legacy order at most once; return its marker row as dict.
+
+    Orders created by the fixed code carry a ``clean`` row at creation.  A
+    legacy order without a marker is reconciled in one transaction.  On failure
+    the recovery writes roll back (original accounts preserved) and a
+    ``failed`` marker is persisted so claim issuance stays suspended across
+    restarts.
+    """
+
+    with db.reader() as conn:
+        row = _read_recovery_row(conn, order_id)
+    if row is not None:
+        return dict(row)
+
+    try:
+        with db.transaction() as conn:
+            row = _read_recovery_row(conn, order_id)
+            if row is not None:
+                return dict(row)
+            return _run_recovery(conn, order_id)
+    except ServiceError as exc:
+        if exc.code == "order_not_found":
+            raise
+        _persist_recovery_failure(order_id, exc)
+    except Exception as exc:  # recovery bookkeeping must not 500 the read path
+        _persist_recovery_failure(order_id, exc)
+
+    with db.reader() as conn:
+        row = _read_recovery_row(conn, order_id)
+    return dict(row) if row is not None else None
+
+
+def _persist_recovery_failure(order_id: str, exc: Exception) -> None:
+    message = getattr(exc, "message", None) or str(exc) or exc.__class__.__name__
+    code = getattr(exc, "code", "recovery_error")
+    try:
+        with db.transaction() as conn:
+            _upsert_recovery(
+                conn, order_id, RECOVERY_FAILED,
+                detail={"code": code, "message": str(message)[:500]},
+                error=str(message)[:500],
+            )
+            _log(conn, order_id, "recovery_failed",
+                 {"code": code, "message": str(message)[:500]})
+    except Exception:
+        # The failed recovery transaction already rolled back, so the original
+        # accounts are intact; nothing else we can do from here.
+        pass
+
+
+def _run_recovery(conn, order_id: str) -> dict:
+    order = _read_order(conn, order_id)  # noqa: F841 - raises 404 when absent
+    segments = _read_segments(conn, order_id)
+    claims = _read_claims(conn, order_id)
+    reconstructed = _reconstruct_pending(segments, claims)
+
+    discrepancies = []
+    for seg in segments:
+        true_iv = reconstructed[seg["name"]]
+        stored_iv = _canonical_intervals(seg["intervals"])
+        if true_iv != stored_iv:
+            discrepancies.append({
+                "segment": seg["name"],
+                "stored_pending": stored_iv,
+                "restored_pending": true_iv,
+            })
+
+    if not discrepancies:
+        # Accounts already agree with the creation records and own completions.
+        _upsert_recovery(conn, order_id, RECOVERY_CLEAN,
+                         detail={"affected": False})
+        _log(conn, order_id, "recovery_checked", {"affected": False})
+        return dict(_read_recovery_row(conn, order_id))
+
+    # Corruption found: restore the wrongly struck needle positions.
+    for seg in segments:
+        conn.execute("UPDATE segments SET intervals=? WHERE order_id=? AND seq=?",
+                     (db.dumps(reconstructed[seg["name"]]), order_id, seg["seq"]))
+
+    detail: dict[str, Any] = {
+        "affected": True,
+        "discrepancies": discrepancies,
+        "completed_claims": [c["id"] for c in claims if c["report_completed"] == 1],
+        "open_claim_id": None,
+    }
+    open_claim = next((c for c in claims if c["reported_at"] is None), None)
+
+    if open_claim is not None:
+        # 有已领未报的段：当前清单版本保持不变，旧领段仍按原领段接报；
+        # 等该领取记录结清后，report 流程再调用 _mark_recovery_recovered 换清单。
+        detail["open_claim_id"] = open_claim["id"]
+        _upsert_recovery(conn, order_id, RECOVERY_HELD,
+                         open_claim_id=open_claim["id"], detail=detail)
+        _log(conn, order_id, "recovery_restored", detail)
+        _log(conn, order_id, "recovery_hold", {
+            "open_claim_id": open_claim["id"],
+            "plan_version": open_claim["plan_version"],
+            "pass_seq": open_claim["pass_seq"],
+            "note": "旧领段未报工，仍按原领段接报，结清后再换恢复清单",
+        })
+        return dict(_read_recovery_row(conn, order_id))
+
+    # No open claim: re-plan against the remaining threading count now and
+    # activate the recovered list.  Infeasibility flips the order to stopped.
+    _log(conn, order_id, "recovery_restored", detail)
+    replan = _replan(conn, order_id, event_kind="recovery_replanned",
+                     event_detail={"recovery": True})
+    _upsert_recovery(conn, order_id, RECOVERY_RECOVERED,
+                     activated_version=replan["plan_version"],
+                     detail={**detail, "replan": replan})
+    _log(conn, order_id, "recovery_activated", {
+        "plan_version": replan["plan_version"],
+        "feasible": replan["feasible"],
+        "reason": replan["reason"],
+    })
+    return dict(_read_recovery_row(conn, order_id))
+
+
+def _mark_recovery_recovered(conn, order_id: str, plan_version: int, *,
+                             settled: str) -> dict:
+    row = _read_recovery_row(conn, order_id)
+    open_claim_id = row["open_claim_id"] if row is not None else None
+    _upsert_recovery(conn, order_id, RECOVERY_RECOVERED,
+                     activated_version=plan_version,
+                     detail={"settled_claim": open_claim_id, "settled": settled,
+                             "activated_plan_version": plan_version})
+    _log(conn, order_id, "recovery_switched", {
+        "open_claim_id": open_claim_id, "settled": settled,
+        "plan_version": plan_version,
+    })
+    return {"status": RECOVERY_RECOVERED, "open_claim_id": open_claim_id,
+            "plan_version": plan_version}
+
+
+def _finalize_held_recovery_completed(conn, order_id: str, claim: dict) -> dict:
+    """Settle a held legacy open claim with completed=true, then switch lists."""
+
+    # The original claimed segment is now settled via the fixed, segment-scoped
+    # strike on the restored accounts; the old list is superseded and the
+    # recovered re-plan (against the unchanged remaining threading budget)
+    # becomes the current list.
+    _close_plan(conn, order_id, claim["plan_version"])
+    replan = _replan(conn, order_id, event_kind="recovery_replanned",
+                     event_detail={"recovery": True, "after_claim": claim["id"],
+                                   "settled": "completed"})
+    if replan["pass_count"] == 0:
+        conn.execute(
+            "UPDATE orders SET status=?, machine_stopped=0, updated_at=? WHERE id=?",
+            (STATUS_FINISHED, _now(), order_id),
+        )
+        replan["order_status"] = STATUS_FINISHED
+    switch = _mark_recovery_recovered(conn, order_id, replan["plan_version"],
+                                     settled="completed")
+    switch.update({"feasible": replan["feasible"], "reason": replan["reason"],
+                   "notice": replan["notice"], "pass_count": replan["pass_count"]})
+    return switch
+
+
 # ----------------------------------------------------------------------- misc
 
 
@@ -638,6 +993,7 @@ def _log(conn, order_id: str, kind: str, detail: dict) -> None:
 
 
 def get_order_events(order_id: str) -> list[dict]:
+    ensure_recovered(order_id)
     with db.reader() as conn:
         _read_order(conn, order_id)
         rows = conn.execute(
